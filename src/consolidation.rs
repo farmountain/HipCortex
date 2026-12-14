@@ -31,6 +31,15 @@ pub struct ConsolidationConfig {
     pub capacity_limit: usize,
     /// Fraction [0, 1] above which a background consolidation pass is triggered.
     pub pressure_threshold: f32,
+    /// Whether `/memory/add` may trigger a background consolidation pass.
+    /// Manual consolidation endpoints are explicit operator actions and are
+    /// not gated by this flag. Defaults to `true` (original behaviour).
+    #[serde(default = "default_auto_consolidation_enabled")]
+    pub auto_consolidation_enabled: bool,
+}
+
+fn default_auto_consolidation_enabled() -> bool {
+    true
 }
 
 impl Default for ConsolidationConfig {
@@ -39,7 +48,90 @@ impl Default for ConsolidationConfig {
             min_group_size: 3,
             capacity_limit: 1000,
             pressure_threshold: 0.7,
+            auto_consolidation_enabled: true,
         }
+    }
+}
+
+impl ConsolidationConfig {
+    /// Operator configuration from the environment (HC-KV-001 fix).
+    ///
+    /// Recognised variables (unset/invalid values fall back to defaults,
+    /// so default HipCortex semantics are unchanged):
+    /// - `HIPCORTEX_CONSOLIDATION_CAPACITY` (usize > 0)
+    /// - `HIPCORTEX_CONSOLIDATION_PRESSURE_THRESHOLD` (f32 in [0, 1])
+    /// - `HIPCORTEX_CONSOLIDATION_MIN_GROUP_SIZE` (usize >= 1)
+    /// - `HIPCORTEX_AUTO_CONSOLIDATION` (`on/off`, `true/false`, `1/0`, `yes/no`)
+    ///
+    /// Capacity is an operator sizing knob: a store expected to hold
+    /// 52,800+ records must be sized for it, otherwise the background pass
+    /// archives Temporal originals and replaces them with a summary
+    /// placeholder once the record count passes 700.
+    pub fn from_env() -> Self {
+        Self::from_env_values(
+            std::env::var("HIPCORTEX_CONSOLIDATION_CAPACITY")
+                .ok()
+                .as_deref(),
+            std::env::var("HIPCORTEX_CONSOLIDATION_PRESSURE_THRESHOLD")
+                .ok()
+                .as_deref(),
+            std::env::var("HIPCORTEX_CONSOLIDATION_MIN_GROUP_SIZE")
+                .ok()
+                .as_deref(),
+            std::env::var("HIPCORTEX_AUTO_CONSOLIDATION")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// Pure parsing core of `from_env`, factored out for unit tests.
+    pub fn from_env_values(
+        capacity: Option<&str>,
+        pressure_threshold: Option<&str>,
+        min_group_size: Option<&str>,
+        auto_consolidation: Option<&str>,
+    ) -> Self {
+        let mut cfg = Self::default();
+        if let Some(v) = capacity.and_then(|s| s.trim().parse::<usize>().ok()) {
+            if v > 0 {
+                cfg.capacity_limit = v;
+            }
+        }
+        if let Some(v) = pressure_threshold.and_then(|s| s.trim().parse::<f32>().ok()) {
+            if v.is_finite() && (0.0..=1.0).contains(&v) {
+                cfg.pressure_threshold = v;
+            }
+        }
+        if let Some(v) = min_group_size.and_then(|s| s.trim().parse::<usize>().ok()) {
+            if v >= 1 {
+                cfg.min_group_size = v;
+            }
+        }
+        if let Some(s) = auto_consolidation {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => cfg.auto_consolidation_enabled = true,
+                "0" | "false" | "off" | "no" => cfg.auto_consolidation_enabled = false,
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// Memory pressure for a record count: `count / capacity_limit`,
+    /// clamped to [0, 1]. A zero capacity reads as full pressure.
+    pub fn pressure_for_count(&self, record_count: usize) -> f32 {
+        if self.capacity_limit == 0 {
+            return 1.0;
+        }
+        (record_count as f32 / self.capacity_limit as f32).min(1.0)
+    }
+
+    /// Whether a background (automatic) consolidation pass should fire at
+    /// this record count. This is the single trigger decision used by
+    /// `/memory/add`; manual consolidation does not consult it.
+    pub fn should_auto_consolidate(&self, record_count: usize) -> bool {
+        self.auto_consolidation_enabled
+            && self.pressure_for_count(record_count) > self.pressure_threshold
     }
 }
 
@@ -57,10 +149,7 @@ pub fn compute_pressure<B: MemoryBackend>(
     store: &MemoryStore<B>,
     config: &ConsolidationConfig,
 ) -> f32 {
-    if config.capacity_limit == 0 {
-        return 1.0;
-    }
-    (store.record_count() as f32 / config.capacity_limit as f32).min(1.0)
+    config.pressure_for_count(store.record_count())
 }
 
 /// Bulk consolidation pass.
@@ -518,4 +607,163 @@ pub fn mine_and_consolidate<B: MemoryBackend>(
         beliefs_induced,
         source_ids_archived,
     })
+}
+
+#[cfg(test)]
+mod hckv_tests {
+    use super::*;
+
+    #[test]
+    fn hckv_defaults_unchanged() {
+        let cfg = ConsolidationConfig::default();
+        assert_eq!(cfg.min_group_size, 3);
+        assert_eq!(cfg.capacity_limit, 1000);
+        assert_eq!(cfg.pressure_threshold, 0.7);
+        assert!(cfg.auto_consolidation_enabled);
+        // No environment values -> exactly the defaults.
+        let cfg = ConsolidationConfig::from_env_values(None, None, None, None);
+        assert_eq!(cfg.capacity_limit, 1000);
+        assert_eq!(cfg.pressure_threshold, 0.7);
+        assert_eq!(cfg.min_group_size, 3);
+        assert!(cfg.auto_consolidation_enabled);
+    }
+
+    #[test]
+    fn hckv_env_overrides_and_invalid_fallback() {
+        let cfg = ConsolidationConfig::from_env_values(
+            Some("200000"),
+            Some("0.7"),
+            Some("5"),
+            Some("off"),
+        );
+        assert_eq!(cfg.capacity_limit, 200_000);
+        assert_eq!(cfg.pressure_threshold, 0.7);
+        assert_eq!(cfg.min_group_size, 5);
+        assert!(!cfg.auto_consolidation_enabled);
+
+        for on in ["1", "true", "ON", "yes"] {
+            assert!(
+                ConsolidationConfig::from_env_values(None, None, None, Some(on))
+                    .auto_consolidation_enabled,
+                "{on} must enable auto-consolidation"
+            );
+        }
+        // Invalid values fall back to defaults, never to a destructive zero.
+        let cfg = ConsolidationConfig::from_env_values(
+            Some("0"),
+            Some("banana"),
+            Some("0"),
+            Some("maybe"),
+        );
+        assert_eq!(cfg.capacity_limit, 1000);
+        assert_eq!(cfg.pressure_threshold, 0.7);
+        assert_eq!(cfg.min_group_size, 3);
+        assert!(cfg.auto_consolidation_enabled);
+        let cfg = ConsolidationConfig::from_env_values(
+            Some("-5"),
+            Some("1.5"),
+            Some("x"),
+            None,
+        );
+        assert_eq!(cfg.capacity_limit, 1000);
+        assert_eq!(cfg.pressure_threshold, 0.7);
+        assert_eq!(cfg.min_group_size, 3);
+    }
+
+    #[test]
+    fn hckv_trigger_at_experiment_scale() {
+        let default_cfg = ConsolidationConfig::default();
+        assert!(!default_cfg.should_auto_consolidate(700));
+        assert!(default_cfg.should_auto_consolidate(701));
+        assert!(default_cfg.should_auto_consolidate(52_800));
+
+        // Experiment instance sized for 52,800+ records plus passive
+        // capture growth: pressure stays far below the 0.7 threshold.
+        let experiment = ConsolidationConfig::from_env_values(
+            Some("200000"),
+            Some("0.7"),
+            None,
+            Some("on"),
+        );
+        assert!(!experiment.should_auto_consolidate(701));
+        assert!(!experiment.should_auto_consolidate(5_000));
+        assert!(!experiment.should_auto_consolidate(52_800));
+        assert!(!experiment.should_auto_consolidate(140_000));
+        assert!(experiment.should_auto_consolidate(140_001));
+
+        // Auto-consolidation explicitly off never fires automatically.
+        let off = ConsolidationConfig::from_env_values(None, None, None, Some("off"));
+        assert!(!off.should_auto_consolidate(52_800));
+    }
+
+    #[test]
+    fn hckv_facts_retrievable_beyond_700_and_5000_records() {
+        // 120 actors x 44 records (2 pinned Law + 42 Temporal) = 5,280
+        // records: beyond both the old 700 trigger and 5,000. Under the
+        // experiment-sized config the trigger never fires, so no Temporal
+        // original is archived or replaced by a summary placeholder.
+        let experiment = ConsolidationConfig::from_env_values(
+            Some("200000"),
+            Some("0.7"),
+            None,
+            Some("on"),
+        );
+        let mut store = MemoryStore::new_in_memory();
+        for a in 0..120 {
+            let actor = format!("actor-{:03}", a);
+            for k in 0..2 {
+                let mut r = MemoryRecord::new(
+                    MemoryType::Law,
+                    actor.clone(),
+                    "h".into(),
+                    format!("mandatory law register rule {} for {}", k, actor),
+                    serde_json::json!({}),
+                );
+                r.priority = "pinned".to_string();
+                r.tags = vec!["hc-kv".to_string(), "mandatory".to_string()];
+                store.add(r).unwrap();
+            }
+            for k in 0..42 {
+                let mut r = MemoryRecord::new(
+                    MemoryType::Temporal,
+                    actor.clone(),
+                    "h".into(),
+                    format!("register code alpha entry {} for {}", k, actor),
+                    serde_json::json!({}),
+                );
+                r.tags = vec!["hc-kv".to_string()];
+                store.add(r).unwrap();
+            }
+            assert!(
+                !experiment.should_auto_consolidate(store.record_count()),
+                "trigger must not fire at {} records",
+                store.record_count()
+            );
+        }
+        assert_eq!(store.record_count(), 5_280);
+        assert!(
+            ConsolidationConfig::default().should_auto_consolidate(store.record_count()),
+            "default config would have fired (the defect)"
+        );
+        assert!(
+            store
+                .all()
+                .iter()
+                .all(|r| !r.target.starts_with("summary:")),
+            "no summary placeholders may replace facts"
+        );
+        // Complete per-actor readback and actor-scoped context retrieval.
+        assert_eq!(store.find_by_actor("actor-042").len(), 44);
+        let scoped = store.search_semantic_for_actor(
+            Some("actor-042"),
+            None,
+            "register code alpha",
+            12,
+            false,
+        );
+        assert_eq!(scoped.len(), 12);
+        assert!(scoped.iter().all(|(r, _)| r.actor == "actor-042"));
+        assert!(scoped[0].0.target.contains("mandatory law"));
+        assert!(scoped[1].0.target.contains("mandatory law"));
+    }
 }

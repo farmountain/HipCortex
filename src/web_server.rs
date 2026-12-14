@@ -1946,7 +1946,7 @@ pub fn build_app<B: MemoryBackend + Send + Sync + 'static>(
                             return (
                                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "error": "goal must be clarified: success_factors is empty",
+                                    "error": "goal must be clarified before react via /clarify: success_factors is empty",
                                     "goal_id": goal_id.to_string(),
                                     "clarify_questions": [
                                         "What specific observable output or state would prove this goal is complete?",
@@ -3412,13 +3412,18 @@ async fn handle_search_flat<B: MemoryBackend + Send + Sync + 'static>(
 
     match store.lock() {
         Ok(ms) => {
-            let results = ms.search_semantic(None, &query, limit, false);
+            // HC-KV-001 fix: same actor-before-limit scoping as
+            // /memory/context (was global search + actor retain).
+            let results = ms.search_semantic_for_actor(
+                params.actor.as_deref(),
+                None,
+                &query,
+                limit,
+                false,
+            );
             let memories: Vec<String> = results
                 .into_iter()
-                .filter(|(r, _)| {
-                    r.expires_at.map_or(true, |exp| exp > now_ts)
-                        && params.actor.as_ref().map_or(true, |a| &r.actor == a)
-                })
+                .filter(|(r, _)| r.expires_at.map_or(true, |exp| exp > now_ts))
                 .map(|(r, _)| format!("[{}] {}", r.action, r.target))
                 .collect();
             let total = memories.len();
@@ -5163,16 +5168,18 @@ async fn handle_add_memory<B: MemoryBackend + Send + Sync + 'static>(
                             vec![record.id],
                             &record.actor,
                         );
-                        let config = ConsolidationConfig::default();
+                        // HC-KV-001 fix: operator-configured capacity /
+                        // threshold / auto-toggle (env), defaults unchanged.
+                        let config = ConsolidationConfig::from_env();
                         let should_consolidate =
-                            compute_pressure(&ms, &config) > config.pressure_threshold;
+                            config.should_auto_consolidate(ms.record_count());
                         if should_consolidate {
                             let store2 = store.clone();
                             let arc2 = archive_store.clone();
                             let sym2 = symbolic_store.clone();
                             let log2 = log.clone();
+                            let cfg = config.clone();
                             tokio::task::spawn_blocking(move || {
-                                let cfg = ConsolidationConfig::default();
                                 if let (Ok(mut ms), Ok(mut arc), Ok(mut sym)) =
                                     (store2.lock(), arc2.lock(), sym2.lock())
                                 {
@@ -5208,7 +5215,8 @@ async fn handle_add_memory<B: MemoryBackend + Send + Sync + 'static>(
                         }),
                     );
                     {
-                        let pressure = compute_pressure(&ms, &ConsolidationConfig::default());
+                        let pressure =
+                            compute_pressure(&ms, &ConsolidationConfig::from_env());
                         calibration.update_from_store(&ms, pressure, 0);
                     }
                     Ok(Json(AddMemoryResponse {
@@ -5766,6 +5774,8 @@ struct ContextRequest {
     actor: Option<String>,
     limit: Option<usize>,
     max_tokens: Option<usize>,
+    /// hckv.2: secret-class records excluded unless explicitly true.
+    include_secret: Option<bool>,
     format: Option<String>, // "markdown" (default) | "plain" | "xml"
 }
 
@@ -5798,11 +5808,17 @@ async fn handle_memory_context<B: MemoryBackend + Send + Sync + 'static>(
     let now_ts = chrono::Utc::now().timestamp();
     match store.lock() {
         Ok(ms) => {
-            let mut results = ms.search_semantic(None, &req.query, limit, false);
-            // Apply actor filter if provided
-            if let Some(actor) = &req.actor {
-                results.retain(|(r, _)| &r.actor == actor);
-            }
+            // HC-KV-001 fix: actor filter inside the search, before the
+            // limit truncates. Global search + retain afterwards let other
+            // actors' pinned records consume the whole limit.
+            let mut results = ms.search_semantic_for_actor_with_options(
+                req.actor.as_deref(),
+                None,
+                &req.query,
+                limit,
+                false,
+                req.include_secret.unwrap_or(false),
+            );
             // Exclude expired
             results.retain(|(r, _)| r.expires_at.map_or(true, |exp| exp > now_ts));
             let record_count = results.len();
