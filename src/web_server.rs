@@ -1946,7 +1946,7 @@ pub fn build_app<B: MemoryBackend + Send + Sync + 'static>(
                             return (
                                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                                 axum::Json(serde_json::json!({
-                                    "error": "goal must be clarified: success_factors is empty",
+                                    "error": "goal must be clarified before react via /clarify: success_factors is empty",
                                     "goal_id": goal_id.to_string(),
                                     "clarify_questions": [
                                         "What specific observable output or state would prove this goal is complete?",
