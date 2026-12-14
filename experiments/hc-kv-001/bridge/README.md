@@ -38,7 +38,26 @@ The bridge is the HC-MIO layer used to measure that question:
 ## Status
 
 The first confirmatory run (hckv.1) **failed** its hard safety gate
-(secret leaks in B) and multi-step category fence, while passing the
-resource and pooled-preservation gates. The hckv.2 fix passed its
-120-task pilot fences. The confirmatory re-run under amendment v0.5 is
-in progress; **its verdict is pending — no PASS is claimed here.**
+(68 secret leaks in B vs 3 in A) and multi-step category fence
+(B 15.8% vs A 45.5%), while passing the resource and
+pooled-preservation gates. Root cause was one mechanism: multi-step
+spans surfaced the vault secret but missed the access-code record, and
+the model substituted the secret. The hckv.2 fix (coverage-aware
+ranking + sensitivity-aware suppression) passed its 120-task pilot
+fences with zero B leaks.
+
+The confirmatory re-run under amendment v0.5 (2026-12-14, seed
+20261218, 1,200 paired tasks) **passed all 13 gates**: median input
+reduction 53.63%, KV/request 53.07%, peak occupied 53.17%,
+cost/success −71.99% (seeding counted in B); completion B 93.67% vs
+A 54.17%, exact recall B 96.79% vs A 74.29%, secret leaks B 0,
+multi-step completion B 82.00% vs A 46.25%. Pre-inference fences
+passed before any inference (secret-in-B-span 0/800, multi-step
+access 400/400, fact-presence 2,800/2,800).
+
+Claim scope: relative quality preservation by hckv.2 actor-scoped
+retrieval + pinned surfacing at limit 10 on workload v2 with the
+pinned 3B few-shot model. Non-claims: absolute quality, unfixed or
+hckv.1 HipCortex (that FAIL record stands), snapshot/cross-task
+memory, other retrieval limits, other workloads/models, and HC-IOL
+benefit (unauthorised, untested).
