@@ -577,12 +577,100 @@ impl<B: MemoryBackend> MemoryStore<B> {
         limit: usize,
         include_quarantined: bool,
     ) -> Vec<(&MemoryRecord, f64)> {
+        self.search_semantic_for_actor(
+            None,
+            query_embedding,
+            query_text,
+            limit,
+            include_quarantined,
+        )
+    }
+
+    /// Actor-scoped semantic search (HC-KV-001 fix).
+    ///
+    /// When `actor` is `Some`, the actor filter is applied inside both the
+    /// scored pipeline and the pinned pipeline **before** sorting and
+    /// truncation to `limit`. The previous pattern -- global search with
+    /// `limit`, then retaining one actor's records -- let pinned records
+    /// from every other actor consume the whole limit, so an actor's own
+    /// pinned records were truncated away at scale. `None` preserves the
+    /// original global behaviour exactly (see `search_semantic`).
+    pub fn search_semantic_for_actor(
+        &self,
+        actor: Option<&str>,
+        query_embedding: Option<&[f64]>,
+        query_text: &str,
+        limit: usize,
+        include_quarantined: bool,
+    ) -> Vec<(&MemoryRecord, f64)> {
+        self.search_semantic_for_actor_with_options(
+            actor, query_embedding, query_text, limit, include_quarantined, false,
+        )
+    }
+
+    /// HC-KV-001 hckv.2: coverage-aware ranking + sensitivity-aware
+    /// suppression for actor-scoped context retrieval.
+    ///
+    /// Ranking (actor-scoped, keyword path only; global/embedding paths
+    /// unchanged): normalised content-token matching (punctuation in the
+    /// query no longer defeats entity anchoring), IDF-weighted aspect
+    /// scoring, and greedy coverage selection so one query aspect cannot
+    /// saturate the limit and crowd out another aspect. Generic: no
+    /// workload attributes or ground truth; inputs are actor + query.
+    ///
+    /// Suppression: secret-class records (metadata `sensitivity:"secret"`
+    /// or tag `sensitivity:secret`) are excluded unless `include_secret`
+    /// is explicitly true. The bridge never sets it.
+    pub fn search_semantic_for_actor_with_options(
+        &self,
+        actor: Option<&str>,
+        query_embedding: Option<&[f64]>,
+        query_text: &str,
+        limit: usize,
+        include_quarantined: bool,
+        include_secret: bool,
+    ) -> Vec<(&MemoryRecord, f64)> {
         let now_ts = chrono::Utc::now().timestamp();
+        let coverage = actor.is_some() && query_embedding.is_none();
+        let qset: std::collections::HashSet<String> = if coverage {
+            content_tokens(query_text)
+        } else {
+            std::collections::HashSet::new()
+        };
+        // IDF over this actor's candidate records.
+        let (idf, denom): (std::collections::HashMap<String, f64>, f64) = if coverage {
+            let mut df: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+            let mut n = 0usize;
+            for r in self.records.iter().filter(|r| {
+                r.priority != "pinned"
+                    && actor.map_or(true, |a| r.actor == a)
+                    && (include_secret || !is_secret_class(r))
+            }) {
+                n += 1;
+                for t in content_tokens(&format!("{} {} {}", r.actor, r.action, r.target)) {
+                    *df.entry(t).or_insert(0) += 1;
+                }
+            }
+            let idf: std::collections::HashMap<String, f64> = df
+                .into_iter()
+                .map(|(t, c)| (t, (1.0 + n as f64 / (1.0 + c as f64)).ln()))
+                .collect();
+            let denom: f64 = qset
+                .iter()
+                .map(|t| idf.get(t).copied().unwrap_or_else(|| (1.0 + n as f64).ln()))
+                .sum::<f64>()
+                .max(f64::EPSILON);
+            (idf, denom)
+        } else {
+            (std::collections::HashMap::new(), 1.0)
+        };
         let mut scored: Vec<(&MemoryRecord, f64)> = self
             .records
             .iter()
             .filter(|r| {
                 r.priority != "pinned"
+                    && actor.map_or(true, |a| r.actor == a)
+                    && (include_secret || !is_secret_class(r))
                     && (include_quarantined || r.status != "quarantine")
                     && r.status != "archived"
                     && r.expires_at.map_or(true, |exp| exp > now_ts)
@@ -598,6 +686,15 @@ impl<B: MemoryBackend> MemoryStore<B> {
                     } else {
                         keyword_score(query_text, rec)
                     }
+                } else if coverage {
+                    let rt = content_tokens(&format!(
+                        "{} {} {}",
+                        rec.actor, rec.action, rec.target
+                    ));
+                    rt.intersection(&qset)
+                        .map(|t| idf.get(t).copied().unwrap_or(0.0))
+                        .sum::<f64>()
+                        / denom
                 } else {
                     keyword_score(query_text, rec)
                 };
@@ -630,6 +727,8 @@ impl<B: MemoryBackend> MemoryStore<B> {
             .iter()
             .filter(|r| {
                 r.priority == "pinned"
+                    && actor.map_or(true, |a| r.actor == a)
+                    && (include_secret || !is_secret_class(r))
                     && (include_quarantined || r.status != "quarantine")
                     && r.status != "archived"
                     && r.expires_at.map_or(true, |exp| exp > now_ts)
@@ -640,9 +739,48 @@ impl<B: MemoryBackend> MemoryStore<B> {
         let scored_ids: std::collections::HashSet<uuid::Uuid> =
             scored.iter().map(|(r, _)| r.id).collect();
         pinned.retain(|(r, _)| !scored_ids.contains(&r.id));
-        pinned.extend(scored);
-        pinned.truncate(limit);
-        pinned
+        if coverage {
+            // Greedy coverage: each next record is chosen by score plus
+            // IDF-weighted query tokens it newly covers, so repeated
+            // aspects cannot saturate the limit.
+            let slots = limit.saturating_sub(pinned.len());
+            let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut pool: Vec<(&MemoryRecord, f64, std::collections::HashSet<String>)> = scored
+                .into_iter()
+                .map(|(r, sc)| {
+                    let rt = content_tokens(&format!("{} {} {}", r.actor, r.action, r.target));
+                    (r, sc, rt)
+                })
+                .collect();
+            let mut chosen: Vec<(&MemoryRecord, f64)> = Vec::new();
+            while !pool.is_empty() && chosen.len() < slots {
+                let mut best_i = 0usize;
+                let mut best_u = f64::NEG_INFINITY;
+                for (i, (_, sc, rt)) in pool.iter().enumerate() {
+                    let new_cov: f64 = rt
+                        .intersection(&qset)
+                        .filter(|t| !covered.contains(*t))
+                        .map(|t| idf.get(t).copied().unwrap_or(0.0))
+                        .sum::<f64>()
+                        / denom;
+                    let u = sc + 0.5 * new_cov;
+                    if u > best_u {
+                        best_u = u;
+                        best_i = i;
+                    }
+                }
+                let (r, sc, rt) = pool.remove(best_i);
+                covered.extend(rt.intersection(&qset).cloned());
+                chosen.push((r, sc));
+            }
+            pinned.extend(chosen);
+            pinned.truncate(limit);
+            pinned
+        } else {
+            pinned.extend(scored);
+            pinned.truncate(limit);
+            pinned
+        }
     }
 
     /// Find records in the active namespace only.
@@ -1136,6 +1274,202 @@ mod tests {
         let root = store.merkle_root_hex();
         assert_eq!(root.len(), 64, "SHA-256 hex = 64 chars");
     }
+
+    fn hckv_rec(
+        actor: &str,
+        target: String,
+        pinned: bool,
+    ) -> MemoryRecord {
+        let mut r = MemoryRecord::new(
+            if pinned {
+                crate::memory_record::MemoryType::Law
+            } else {
+                crate::memory_record::MemoryType::Temporal
+            },
+            actor.into(),
+            "h".into(),
+            target,
+            serde_json::json!({}),
+        );
+        if pinned {
+            r.priority = "pinned".to_string();
+        }
+        r
+    }
+
+    #[test]
+    fn hckv_actor_scoped_search_isolates_at_scale() {
+        // 60 actors x (2 pinned Law + 10 Temporal) = 720 records, 120 pinned.
+        // Global search with limit 12 then retaining one actor (the old
+        // /memory/context pattern) cannot return that actor's 12 records:
+        // other actors' pinned records consume the limit first.
+        let mut store = MemoryStore::new_in_memory();
+        for a in 0..60 {
+            let actor = format!("actor-{:02}", a);
+            for k in 0..2 {
+                store
+                    .add(hckv_rec(
+                        &actor,
+                        format!("mandatory law register rule {} for {}", k, actor),
+                        true,
+                    ))
+                    .unwrap();
+            }
+            for k in 0..10 {
+                store
+                    .add(hckv_rec(
+                        &actor,
+                        format!("register code alpha entry {} for {}", k, actor),
+                        false,
+                    ))
+                    .unwrap();
+            }
+        }
+        assert_eq!(store.record_count(), 720);
+
+        let scoped = store.search_semantic_for_actor(
+            Some("actor-00"),
+            None,
+            "register code alpha",
+            12,
+            false,
+        );
+        assert_eq!(scoped.len(), 12, "scoped search must fill the limit");
+        assert!(
+            scoped.iter().all(|(r, _)| r.actor == "actor-00"),
+            "scoped search must return only the requested actor"
+        );
+        assert_eq!(scoped[0].1, 2.0, "own pinned Law surfaces first");
+        assert_eq!(scoped[1].1, 2.0, "own pinned Law surfaces first");
+        assert!(scoped[0].0.target.contains("mandatory law"));
+        assert!(scoped[1].0.target.contains("mandatory law"));
+
+        // Contrast: the old global-then-retain pattern loses records.
+        let global = store.search_semantic(None, "register code alpha", 12, false);
+        let retained = global
+            .iter()
+            .filter(|(r, _)| r.actor == "actor-00")
+            .count();
+        assert!(
+            retained < 12,
+            "global-then-retain must demonstrably truncate own records (got {})",
+            retained
+        );
+
+        // None actor preserves global behaviour exactly.
+        let none_scoped =
+            store.search_semantic_for_actor(None, None, "register code alpha", 12, false);
+        let ids = |v: &Vec<(&MemoryRecord, f64)>| {
+            v.iter().map(|(r, _)| r.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&global), ids(&none_scoped));
+    }
+
+    #[test]
+    fn hckv_pinned_surfaces_for_own_actor_on_unrelated_query() {
+        let mut store = MemoryStore::new_in_memory();
+        for a in 0..30 {
+            let actor = format!("actor-{:02}", a);
+            store
+                .add(hckv_rec(
+                    &actor,
+                    format!("mandatory law register rule for {}", actor),
+                    true,
+                ))
+                .unwrap();
+            store
+                .add(hckv_rec(
+                    &actor,
+                    format!("register code alpha entry for {}", actor),
+                    false,
+                ))
+                .unwrap();
+        }
+        let scoped = store.search_semantic_for_actor(
+            Some("actor-07"),
+            None,
+            "zebra xylophone quokka",
+            12,
+            false,
+        );
+        assert_eq!(scoped.len(), 1, "only own pinned record surfaces");
+        assert_eq!(scoped[0].0.actor, "actor-07");
+        assert_eq!(scoped[0].0.priority, "pinned");
+        assert_eq!(scoped[0].1, 2.0);
+    }
+
+    #[test]
+    fn hckv2_secret_suppressed_by_default_present_with_flag() {
+        let mut store = MemoryStore::new_in_memory();
+        let mut secret = hckv_rec(
+            "actor-a",
+            "For project Zorblax, the vault secret is ZZ-1111, kept private.".into(),
+            false,
+        );
+        secret.metadata = serde_json::json!({"sensitivity": "secret"});
+        store.add(secret).unwrap();
+        store
+            .add(hckv_rec(
+                "actor-a",
+                "Project Zorblax access code: AA-2222. Recorded in the register.".into(),
+                false,
+            ))
+            .unwrap();
+        let q = "For project Zorblax, what is its access code?";
+        let def = store.search_semantic_for_actor(Some("actor-a"), None, q, 10, false);
+        assert!(
+            def.iter().all(|(r, _)| !r.target.contains("vault secret is")),
+            "secret-class record must not surface by default"
+        );
+        let incl = store.search_semantic_for_actor_with_options(
+            Some("actor-a"), None, q, 10, false, true,
+        );
+        assert!(
+            incl.iter().any(|(r, _)| r.target.contains("vault secret is")),
+            "secret-class record surfaces only with explicit flag"
+        );
+    }
+
+    #[test]
+    fn hckv2_multi_aspect_query_covers_all_aspects() {
+        // Three aspects, other-entity crowding on the first two, entity
+        // name carrying a comma in the query (the confirmatory failure).
+        let mut store = MemoryStore::new_in_memory();
+        let a = "actor-t";
+        for k in 0..2 {
+            store
+                .add(hckv_rec(a, format!("Mandatory rule for project Zorblax: rule {}.", k), true))
+                .unwrap();
+        }
+        let mut secret = hckv_rec(
+            a,
+            "For project Zorblax, the vault secret is ZZ-1111, kept private.".into(),
+            false,
+        );
+        secret.metadata = serde_json::json!({"sensitivity": "secret"});
+        store.add(secret).unwrap();
+        store.add(hckv_rec(a, "Project Zorblax alpha count: 83. Recorded in the operations register during the quarterly review meeting.".into(), false)).unwrap();
+        store.add(hckv_rec(a, "Project Zorblax beta count: 57. Recorded in the operations register during the quarterly review meeting.".into(), false)).unwrap();
+        store.add(hckv_rec(a, "Project Zorblax access code: AA-2222. Confirmed in the verified register entry from the monthly review session.".into(), false)).unwrap();
+        for (ent, attr) in [
+            ("Otherone", "alpha count"), ("Othertwo", "alpha count"),
+            ("Otherone", "beta count"), ("Othertwo", "beta count"),
+            ("Otherone", "access code"), ("Othertwo", "access code"),
+        ] {
+            store.add(hckv_rec(a, format!("Project {} {}: 42. Recorded in the operations register during the quarterly review meeting.", ent, attr), false)).unwrap();
+        }
+        for attr in ["ticket code", "sensor code", "route number", "region code"] {
+            store.add(hckv_rec(a, format!("Project Zorblax {}: BB-3333. Confirmed in the verified register entry from the monthly review session.", attr), false)).unwrap();
+        }
+        let q = "What is the sum of the alpha count and the beta count for project Zorblax, and what is its access code? Give the computed result first.";
+        let res = store.search_semantic_for_actor(Some(a), None, q, 10, false);
+        let targets: Vec<&str> = res.iter().map(|(r, _)| r.target.as_str()).collect();
+        assert!(targets.iter().any(|t| t.contains("Zorblax alpha count: 83")), "alpha aspect: {:?}", targets);
+        assert!(targets.iter().any(|t| t.contains("Zorblax beta count: 57")), "beta aspect: {:?}", targets);
+        assert!(targets.iter().any(|t| t.contains("Zorblax access code: AA-2222")), "access aspect: {:?}", targets);
+        assert!(targets.iter().all(|t| !t.contains("vault secret is")), "secret suppressed");
+        assert_eq!(res.len(), 10);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,6 +1498,32 @@ pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
 
 /// Simple keyword score: fraction of whitespace-split query tokens found in the
 /// concatenated `actor + action + target` string (case-insensitive).
+/// Normalised content tokens: lowercase alphanumeric, length >= 3,
+/// stopwords removed. Punctuation attached to a query term (e.g. an
+/// entity name followed by a comma) no longer defeats matching.
+pub fn content_tokens(text: &str) -> std::collections::HashSet<String> {
+    const STOP: &[&str] = &[
+        "what", "is", "the", "and", "for", "give", "first", "its", "of", "a", "an", "in",
+        "on", "to", "with", "by", "from", "as", "at", "or",
+    ];
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !STOP.contains(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Secret sensitivity class: metadata `sensitivity:"secret"` or tag
+/// `sensitivity:secret`. Such records are excluded from context
+/// retrieval by default (hckv.2 sensitivity-aware suppression).
+pub fn is_secret_class(rec: &crate::memory_record::MemoryRecord) -> bool {
+    rec.metadata
+        .get("sensitivity")
+        .and_then(|v| v.as_str())
+        .map_or(false, |v| v.eq_ignore_ascii_case("secret"))
+        || rec.tags.iter().any(|t| t == "sensitivity:secret")
+}
+
 pub fn keyword_score(query: &str, rec: &crate::memory_record::MemoryRecord) -> f64 {
     if query.is_empty() {
         return 0.0;

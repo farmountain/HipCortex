@@ -930,7 +930,7 @@ impl<B: MemoryBackend + Send + Sync + 'static> CognitiveHandle<B> {
         if let Ok(store) = self.memory.lock() {
             let pressure = crate::consolidation::compute_pressure(
                 &*store,
-                &crate::consolidation::ConsolidationConfig::default(),
+                &crate::consolidation::ConsolidationConfig::from_env(),
             );
             self.calibration.update_from_store(&*store, pressure, tx_cursor);
         }
