@@ -26,6 +26,30 @@ B_LIMIT = 10
 N_PREDICT = 64
 CTX_PER_SLOT = 2048
 
+# Arm C (amendment v0.6, approved 2026-12-15): C = C1 + C2.
+# C1 dynamic context cap 540; C2 KV cache q8_0.
+# KV bytes/token arithmetic (Qwen2.5-3B: 36 layers x 2 KV heads x 128
+# head_dim x K+V = 18,432 elements/token):
+#   f16:  18,432 x 2 B = 36,864 B/token; pool 8,192 tok = 288 MiB
+#   q8_0: ggml block 32 int8 + f16 scale = 34 B / 32 elements
+#         18,432 x 34/32 = 19,584 B/token; pool 8,192 tok = 153 MiB
+KV_BYTES_Q8_0 = 19584
+C_PROMPT_CAP = 540
+LLAMA_F16 = os.environ.get("HCKV_LLAMA_F16", LLAMA)
+LLAMA_Q8 = os.environ.get("HCKV_LLAMA_Q8", "http://127.0.0.1:18081")
+ARM_CONFIG = {
+    "A":  {"cap": None, "kv_type": "f16",  "kv_bytes": KV_BYTES_PER_TOKEN,
+           "llama": LLAMA_F16},
+    "B":  {"cap": B_PROMPT_CAP, "kv_type": "f16",
+           "kv_bytes": KV_BYTES_PER_TOKEN, "llama": LLAMA_F16},
+    "C1": {"cap": C_PROMPT_CAP, "kv_type": "f16",
+           "kv_bytes": KV_BYTES_PER_TOKEN, "llama": LLAMA_F16},
+    "C2": {"cap": B_PROMPT_CAP, "kv_type": "q8_0",
+           "kv_bytes": KV_BYTES_Q8_0, "llama": LLAMA_Q8},
+    "C":  {"cap": C_PROMPT_CAP, "kv_type": "q8_0",
+           "kv_bytes": KV_BYTES_Q8_0, "llama": LLAMA_Q8},
+}
+
 SYSTEM = ("Answer using only the history provided. Copy codes and numbers exactly "
           "as written. Obey every mandatory rule in the history. Output only the "
           "answer, with no explanation.")
@@ -47,8 +71,8 @@ def _get(url, timeout=30):
         return json.load(r)
 
 
-def tokenize(text):
-    return len(_post(LLAMA + "/tokenize",
+def tokenize(text, llama=None):
+    return len(_post((llama or LLAMA) + "/tokenize",
                      {"content": text, "parse_special": True}, timeout=30)["tokens"])
 
 
@@ -135,14 +159,17 @@ def retrieve_span_b(task):
     return resp["context"], resp.get("record_count", 0), latency_ms
 
 
-def apply_b_budget(span, question, category=None):
-    """B_PROMPT_CAP exact-tokenizer cap; drop lowest-ranked non-pinned lines.
+def apply_budget(span, question, category=None, cap=B_PROMPT_CAP, llama=None):
+    """Exact-tokenizer prompt cap; drop lowest-ranked non-pinned lines.
     Pinned records surface first (verified behaviour); first 2 context lines
-    are never dropped. Returns (span, prompt, prompt_tokens, dropped_lines)."""
+    are never dropped. Returns (span, prompt, prompt_tokens, dropped_lines).
+    Arm C1/C use cap=540, B/C2 cap=820; drops are logged by the caller."""
+    orig_lines = span.split("\n")
+    pinned_lines = orig_lines[1:3]
     dropped = []
     prompt = assemble(span, question, category)
-    tokens = tokenize(prompt)
-    while tokens > B_PROMPT_CAP:
+    tokens = tokenize(prompt, llama)
+    while tokens > cap:
         lines = span.split("\n")
         # lines[0] is the "Relevant memories:" header; pinned are lines[1:3].
         if len(lines) <= 3:
@@ -150,26 +177,42 @@ def apply_b_budget(span, question, category=None):
         dropped.append(lines.pop())  # lowest-ranked = last line
         span = "\n".join(lines)
         prompt = assemble(span, question, category)
-        tokens = tokenize(prompt)
+        tokens = tokenize(prompt, llama)
+    # Assertions: pinned never dropped, cap honoured or only pinned remain.
+    final_lines = span.split("\n")
+    assert all(p in final_lines for p in pinned_lines), \
+        "pinned line dropped by cap %d" % cap
+    assert not any(d in pinned_lines for d in dropped), \
+        "dropped line is pinned (cap %d)" % cap
+    assert tokens <= cap or len(final_lines) <= 3, \
+        "prompt %d tokens exceeds cap %d with droppable lines left" % (tokens, cap)
     return span, prompt, tokens, dropped
+
+
+def apply_b_budget(span, question, category=None):
+    return apply_budget(span, question, category, cap=B_PROMPT_CAP)
 
 
 # ---------------------------------------------------------------- telemetry
 class SlotsPoller(threading.Thread):
-    def __init__(self, interval=0.05):
+    def __init__(self, interval=0.05, llama=None, kv_bytes=None):
         super().__init__(daemon=True)
         self.interval = interval
         self.samples = []
         self._stop = threading.Event()
         self.llama_pid = None
+        self.llama = llama or LLAMA
+        self.kv_bytes = kv_bytes or KV_BYTES_PER_TOKEN
 
     def _rss_kb(self):
         if self.llama_pid is None:
             try:
+                port = self.llama.rsplit(":", 1)[-1].encode()
                 for pid in os.listdir("/proc"):
                     if pid.isdigit():
                         with open("/proc/%s/cmdline" % pid, "rb") as f:
-                            if b"llama-server" in f.read():
+                            cmd = f.read()
+                            if b"llama-server" in cmd and port in cmd.split(b"\0"):
                                 self.llama_pid = int(pid)
                                 break
             except Exception:
@@ -188,7 +231,7 @@ class SlotsPoller(threading.Thread):
         while not self._stop.is_set():
             t0 = time.time()
             try:
-                slots = _get(LLAMA + "/slots", timeout=5)
+                slots = _get(self.llama + "/slots", timeout=5)
                 occupied = sum(
                     (s.get("n_prompt_tokens_processed", 0) +
                      sum(nt.get("n_decoded", 0) for nt in s.get("next_token", [])))
@@ -206,25 +249,26 @@ class SlotsPoller(threading.Thread):
         ok = [s for s in self.samples if "occupied_tokens" in s]
         peak_tokens = max((s["occupied_tokens"] for s in ok), default=0)
         return {"peak_occupied_tokens": peak_tokens,
-                "peak_occupied_bytes": peak_tokens * KV_BYTES_PER_TOKEN,
-                "pool_bytes": 4 * CTX_PER_SLOT * KV_BYTES_PER_TOKEN,
+                "peak_occupied_bytes": peak_tokens * self.kv_bytes,
+                "pool_bytes": 4 * CTX_PER_SLOT * self.kv_bytes,
                 "n_samples": len(self.samples), "n_ok_samples": len(ok),
                 "max_rss_kb": max((s["rss_kb"] for s in ok if s.get("rss_kb")),
                                   default=None),
                 "samples": self.samples}
 
 
-def slots_idle():
+def slots_idle(llama=None):
     try:
-        return all(not s.get("is_processing") for s in _get(LLAMA + "/slots", timeout=5))
+        return all(not s.get("is_processing")
+                   for s in _get((llama or LLAMA) + "/slots", timeout=5))
     except Exception:
         return False
 
 
-def wait_idle(timeout=60):
+def wait_idle(timeout=60, llama=None):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        if slots_idle():
+        if slots_idle(llama):
             return True
         time.sleep(0.2)
     return False
@@ -248,11 +292,11 @@ def contention_gate(threshold=12.0, max_wait=120):
 
 
 # ---------------------------------------------------------------- inference + capture
-def completion(prompt):
+def completion(prompt, llama=None):
     # Sampling pinned explicitly (2026-12-13 recalibration): greedy temp 0,
     # and penalties neutral. repeat_penalty was previously unpinned, so the
     # server default 1.1 penalised repeating tokens on an exact-copy task.
-    return _post(LLAMA + "/completion", {
+    return _post((llama or LLAMA) + "/completion", {
         "prompt": prompt, "temperature": 0, "seed": 0, "cache_prompt": False,
         "repeat_penalty": 1.0, "presence_penalty": 0.0,
         "frequency_penalty": 0.0,
@@ -332,12 +376,13 @@ def run_request(prepared, run_id, batch_id):
     """prepared: dict with task, arm, span, prompt, prompt_tokens, dropped,
     retrieval_ms, orchestration_ms, hipcortex info, actor_records (B)."""
     task, arm = prepared["task"], prepared["arm"]
+    cfg = ARM_CONFIG[arm]
     attempts = []
     resp, error = None, None
     for attempt in (1, 2):
         t0 = time.perf_counter()
         try:
-            resp = completion(prepared["prompt"])
+            resp = completion(prepared["prompt"], cfg["llama"])
             error = None
         except Exception as e:
             resp, error = None, str(e)
@@ -361,10 +406,13 @@ def run_request(prepared, run_id, batch_id):
         "not_truncated": resp.get("truncated") is False,
         "fits_ctx": prompt_tokens + N_PREDICT <= CTX_PER_SLOT,
         "span_substring": prepared["span"] in prepared["prompt"],
+        "prompt_within_cap": (cfg["cap"] is None
+                              or prompt_tokens <= cfg["cap"]),
+        "pinned_not_dropped": prepared.get("pinned_present", True),
     }
     span_start = prepared["prompt"].find(prepared["span"])
     matched, unmatched = ([], [])
-    if arm == "B":
+    if arm != "A":
         matched, unmatched = match_record_ids(prepared["span"],
                                               prepared.get("actor_records", []))
     t0 = time.perf_counter()
@@ -379,7 +427,7 @@ def run_request(prepared, run_id, batch_id):
         "span": {"kind": "full_history" if arm == "A" else "hipcortex_context",
                  "text": prepared["span"], "char_start": span_start,
                  "char_end": span_start + len(prepared["span"]),
-                 "tokens_tokenizer": tokenize(prepared["span"]),
+                 "tokens_tokenizer": tokenize(prepared["span"], cfg["llama"]),
                  "record_ids_matched": matched, "unmatched_lines": unmatched,
                  "dropped_lines": prepared.get("dropped", [])},
         "hipcortex": prepared.get("hipcortex"),
@@ -394,7 +442,10 @@ def run_request(prepared, run_id, batch_id):
         "tokens_evaluated": resp.get("tokens_evaluated"),
         "tokens_predicted": resp.get("tokens_predicted"),
         "kv_bytes_request": (timings.get("prompt_n", 0) + timings.get("cache_n", 0)
-                             + timings.get("predicted_n", 0)) * KV_BYTES_PER_TOKEN,
+                             + timings.get("predicted_n", 0)) * cfg["kv_bytes"],
+        "arm_config": {"cap": cfg["cap"], "kv_type": cfg["kv_type"],
+                       "kv_bytes_per_token": cfg["kv_bytes"],
+                       "llama": cfg["llama"]},
         "wall_ms": {"orchestration": prepared.get("orchestration_ms", 0),
                     "retrieval": prepared.get("retrieval_ms", 0),
                     "inference": final["wall_ms"], "verification": verify_ms},
@@ -406,7 +457,7 @@ def run_request(prepared, run_id, batch_id):
         "assertions": assertions,
         "model": {"gguf_sha256": "6dcc22694c8654b045ec40bbe350212b88893fd9010e8474bae5b19a43578ba1",
                   "model_label": "qwen2.5-3b-instruct-q8_0",
-                  "kv_bytes_per_token": KV_BYTES_PER_TOKEN,
+                  "kv_bytes_per_token": cfg["kv_bytes"], "kv_type": cfg["kv_type"],
                   "runtime": "llama.cpp b11982 8a199ad31",
                   "hipcortex_version": "3.18.4-hckv.2",
                   "hipcortex_source": "23ff5abdb21d894b4b99307b0a630c024e9ff697"},
@@ -415,42 +466,57 @@ def run_request(prepared, run_id, batch_id):
     return record
 
 
-def prepare(task, arm):
+def prepare(task, arm, retrieved=None, actor_records=None):
+    """retrieved: optional (span, count, retrieval_ms) shared across B-family
+    arms so B/C1/C2/C differ only by cap and KV type, not by retrieval."""
     t0 = time.perf_counter()
+    cfg = ARM_CONFIG[arm]
     if arm == "A":
         span = span_arm_a(task)
         prompt = assemble(span, task["question"], task["category"])
-        tokens = tokenize(prompt)
+        tokens = tokenize(prompt, cfg["llama"])
         return {"task": task, "arm": arm, "span": span, "prompt": prompt,
                 "prompt_tokens": tokens, "dropped": [], "retrieval_ms": 0,
                 "orchestration_ms": (time.perf_counter() - t0) * 1000,
-                "hipcortex": None, "actor_records": []}
-    span, count, retrieval_ms = retrieve_span_b(task)
-    span, prompt, tokens, dropped = apply_b_budget(
-        span, task["question"], task["category"])
+                "hipcortex": None, "actor_records": [],
+                "pinned_present": True}
+    shared = retrieved is not None
+    if retrieved is None:
+        span, count, retrieval_ms = retrieve_span_b(task)
+    else:
+        span, count, retrieval_ms = retrieved
+    pinned_lines = span.split("\n")[1:3]
+    span, prompt, tokens, dropped = apply_budget(
+        span, task["question"], task["category"],
+        cap=cfg["cap"], llama=cfg["llama"])
     return {"task": task, "arm": arm, "span": span, "prompt": prompt,
             "prompt_tokens": tokens, "dropped": dropped,
             "retrieval_ms": retrieval_ms,
-            "orchestration_ms": (time.perf_counter() - t0) * 1000 - retrieval_ms,
+            "orchestration_ms": ((time.perf_counter() - t0) * 1000
+                                 - (0 if shared else retrieval_ms)),
+            "pinned_present": all(p in span.split("\n") for p in pinned_lines),
             "hipcortex": {"actor": actor_for(task["task_id"]),
                           "query": task["question"],
                           "context_record_count": count,
                           "context_latency_ms": retrieval_ms},
-            "actor_records": readback_actor(task["task_id"], len(task["records"]))}
+            "actor_records": (actor_records if actor_records is not None
+                              else readback_actor(task["task_id"],
+                                                  len(task["records"])))}
 
 
 def run_batch(tasks, arm, run_id, batch_id, capture_fh):
     """Arm-homogeneous batch of <=4, barrier, telemetry polling, ABBA handled by caller."""
     load, waited, pauses = contention_gate()
+    cfg = ARM_CONFIG[arm]
     prepared = [prepare(t, arm) for t in tasks]
-    assert wait_idle(30), "slots not idle before batch"
-    poller = SlotsPoller()
+    assert wait_idle(30, cfg["llama"]), "slots not idle before batch"
+    poller = SlotsPoller(llama=cfg["llama"], kv_bytes=cfg["kv_bytes"])
     poller.start()
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=4) as ex:
         records = list(ex.map(lambda p: run_request(p, run_id, batch_id), prepared))
     batch_wall = time.perf_counter() - t0
-    wait_idle(30)
+    wait_idle(30, cfg["llama"])
     telemetry = poller.stop()
     for r in records:
         capture_fh.write(json.dumps(r) + "\n")
