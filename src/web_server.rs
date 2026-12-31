@@ -5776,6 +5776,8 @@ struct ContextRequest {
     max_tokens: Option<usize>,
     /// hckv.2: secret-class records excluded unless explicitly true.
     include_secret: Option<bool>,
+    /// hckv.3-status: superseded records excluded unless explicitly true.
+    include_superseded: Option<bool>,
     format: Option<String>, // "markdown" (default) | "plain" | "xml"
 }
 
@@ -5818,19 +5820,31 @@ async fn handle_memory_context<B: MemoryBackend + Send + Sync + 'static>(
                 limit,
                 false,
                 req.include_secret.unwrap_or(false),
+                req.include_superseded.unwrap_or(false),
             );
             // Exclude expired
             results.retain(|(r, _)| r.expires_at.map_or(true, |exp| exp > now_ts));
             let record_count = results.len();
             let fmt = req.format.as_deref().unwrap_or("markdown");
             let lines: Vec<String> = results.iter().map(|(r, score)| {
+                // hckv.3-status: absent-slot records render as an explicit
+                // marker generated from metadata; governing rules and
+                // explicitly-included superseded records carry a status
+                // label. Assembly-side semantics, not caller prompt text.
+                let text = match crate::memory_store::absent_slot_marker(r) {
+                    Some(marker) => marker,
+                    None => match crate::memory_store::status_label(r) {
+                        Some(label) => format!("{}{}", label, r.target),
+                        None => r.target.clone(),
+                    },
+                };
                 match fmt {
                     "xml" => format!("  <memory score=\"{:.2}\" confidence=\"{:.2}\" source=\"{}\">[{}] {}</memory>",
-                        score, r.confidence, r.source.as_deref().unwrap_or("unknown"), r.action, r.target),
+                        score, r.confidence, r.source.as_deref().unwrap_or("unknown"), r.action, text),
                     "plain" => format!("- [{}] {} (confidence: {:.0}%)",
-                        r.action, r.target, r.confidence * 100.0),
+                        r.action, text, r.confidence * 100.0),
                     _ => format!("- **[{}]** {} *(confidence: {:.0}%, source: {})*",
-                        r.action, r.target, r.confidence * 100.0,
+                        r.action, text, r.confidence * 100.0,
                         r.source.as_deref().unwrap_or("unknown")),
                 }
             }).collect();
