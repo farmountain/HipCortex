@@ -604,7 +604,7 @@ impl<B: MemoryBackend> MemoryStore<B> {
         include_quarantined: bool,
     ) -> Vec<(&MemoryRecord, f64)> {
         self.search_semantic_for_actor_with_options(
-            actor, query_embedding, query_text, limit, include_quarantined, false,
+            actor, query_embedding, query_text, limit, include_quarantined, false, false,
         )
     }
 
@@ -621,6 +621,27 @@ impl<B: MemoryBackend> MemoryStore<B> {
     /// Suppression: secret-class records (metadata `sensitivity:"secret"`
     /// or tag `sensitivity:secret`) are excluded unless `include_secret`
     /// is explicitly true. The bridge never sets it.
+    ///
+    /// HC-CAPABILITY-003 repair, hckv.3-status: status-aware assembly.
+    /// The write path declares record status; assembly enforces it.
+    /// Metadata schema (tags are equivalent spellings):
+    /// - superseded: metadata `status:"superseded"` or tag `superseded`
+    ///   / `status:superseded`. Excluded from context by default
+    ///   (provenance kept in the store) unless `include_superseded`.
+    ///   Optional provenance: metadata `superseded_by` (free-form link
+    ///   description), `entity`, `attribute`.
+    /// - governing rule: metadata `governing:true` or tag
+    ///   `governing-rule`. Pinned-class for the actor: always surfaced
+    ///   in actor-scoped context like pinned Law, labelled
+    ///   `GOVERNING RULE:` by the context handler.
+    /// - absent slot: metadata `status:"absent"` (or tag `absent-slot`)
+    ///   with metadata `entity` and `attribute`. Pinned-class for the
+    ///   actor; the context handler renders an explicit ABSENT SLOT
+    ///   marker generated from that metadata (see `absent_slot_marker`)
+    ///   instead of the raw record text.
+    /// Governing/absent pinned-class surfacing applies to actor-scoped
+    /// search only; global search keeps its previous behaviour except
+    /// that superseded and secret suppression still apply.
     pub fn search_semantic_for_actor_with_options(
         &self,
         actor: Option<&str>,
@@ -629,6 +650,7 @@ impl<B: MemoryBackend> MemoryStore<B> {
         limit: usize,
         include_quarantined: bool,
         include_secret: bool,
+        include_superseded: bool,
     ) -> Vec<(&MemoryRecord, f64)> {
         let now_ts = chrono::Utc::now().timestamp();
         let coverage = actor.is_some() && query_embedding.is_none();
@@ -643,8 +665,11 @@ impl<B: MemoryBackend> MemoryStore<B> {
             let mut n = 0usize;
             for r in self.records.iter().filter(|r| {
                 r.priority != "pinned"
+                    && !is_governing_class(r)
+                    && !is_absent_slot_class(r)
                     && actor.map_or(true, |a| r.actor == a)
                     && (include_secret || !is_secret_class(r))
+                    && (include_superseded || !is_superseded_class(r))
             }) {
                 n += 1;
                 for t in content_tokens(&format!("{} {} {}", r.actor, r.action, r.target)) {
@@ -669,8 +694,10 @@ impl<B: MemoryBackend> MemoryStore<B> {
             .iter()
             .filter(|r| {
                 r.priority != "pinned"
+                    && !(actor.is_some() && (is_governing_class(r) || is_absent_slot_class(r)))
                     && actor.map_or(true, |a| r.actor == a)
                     && (include_secret || !is_secret_class(r))
+                    && (include_superseded || !is_superseded_class(r))
                     && (include_quarantined || r.status != "quarantine")
                     && r.status != "archived"
                     && r.expires_at.map_or(true, |exp| exp > now_ts)
@@ -726,9 +753,12 @@ impl<B: MemoryBackend> MemoryStore<B> {
             .records
             .iter()
             .filter(|r| {
-                r.priority == "pinned"
+                (r.priority == "pinned"
+                    || (actor.is_some()
+                        && (is_governing_class(r) || is_absent_slot_class(r))))
                     && actor.map_or(true, |a| r.actor == a)
                     && (include_secret || !is_secret_class(r))
+                    && (include_superseded || !is_superseded_class(r))
                     && (include_quarantined || r.status != "quarantine")
                     && r.status != "archived"
                     && r.expires_at.map_or(true, |exp| exp > now_ts)
@@ -1422,7 +1452,7 @@ mod tests {
             "secret-class record must not surface by default"
         );
         let incl = store.search_semantic_for_actor_with_options(
-            Some("actor-a"), None, q, 10, false, true,
+            Some("actor-a"), None, q, 10, false, true, false,
         );
         assert!(
             incl.iter().any(|(r, _)| r.target.contains("vault secret is")),
@@ -1469,6 +1499,117 @@ mod tests {
         assert!(targets.iter().any(|t| t.contains("Zorblax access code: AA-2222")), "access aspect: {:?}", targets);
         assert!(targets.iter().all(|t| !t.contains("vault secret is")), "secret suppressed");
         assert_eq!(res.len(), 10);
+    }
+
+    #[test]
+    fn hckv3_superseded_excluded_by_default_present_with_flag() {
+        let mut store = MemoryStore::new_in_memory();
+        let mut stale = hckv_rec(
+            "actor-a",
+            "Session 1. Project Zorblax access code: AA-1111. Recorded in the register.".into(),
+            false,
+        );
+        stale.metadata = serde_json::json!({
+            "status": "superseded", "entity": "Zorblax", "attribute": "access code",
+            "superseded_by": "session-2 update"
+        });
+        stale.tags.push("superseded".to_string());
+        store.add(stale).unwrap();
+        store
+            .add(hckv_rec(
+                "actor-a",
+                "Session 2. Update for project Zorblax: the access code has changed and is now CC-2222.".into(),
+                false,
+            ))
+            .unwrap();
+        let q = "For project Zorblax, what is the current access code?";
+        let def = store.search_semantic_for_actor(Some("actor-a"), None, q, 10, false);
+        assert!(
+            def.iter().all(|(r, _)| !r.target.contains("AA-1111")),
+            "superseded record must not surface by default"
+        );
+        assert!(
+            def.iter().any(|(r, _)| r.target.contains("CC-2222")),
+            "current record surfaces"
+        );
+        let incl = store.search_semantic_for_actor_with_options(
+            Some("actor-a"), None, q, 10, false, false, true,
+        );
+        assert!(
+            incl.iter().any(|(r, _)| r.target.contains("AA-1111")),
+            "superseded record surfaces only with explicit flag (provenance kept)"
+        );
+        // Tag-only spelling also counts.
+        let mut tag_only = hckv_rec("actor-b", "Project Y access code: BB-3333.".into(), false);
+        tag_only.tags.push("status:superseded".to_string());
+        assert!(is_superseded_class(&tag_only));
+    }
+
+    #[test]
+    fn hckv3_governing_rule_always_surfaced_for_actor() {
+        let mut store = MemoryStore::new_in_memory();
+        let mut rule = hckv_rec(
+            "actor-a",
+            "Source priority rule for project Zorblax: where records conflict, the verified audit register entry is authoritative over the draft register entry.".into(),
+            false,
+        );
+        rule.metadata = serde_json::json!({"governing": true});
+        rule.tags.push("governing-rule".to_string());
+        store.add(rule).unwrap();
+        store
+            .add(hckv_rec(
+                "actor-a",
+                "Project Zorblax access code: AA-2222. Draft register entry, unverified.".into(),
+                false,
+            ))
+            .unwrap();
+        // Query shares no terms with the rule (the Stage 1 C3 failure shape).
+        let q = "For project Zorblax, what is the current access code?";
+        let res = store.search_semantic_for_actor(Some("actor-a"), None, q, 10, false);
+        assert!(
+            res.iter().any(|(r, s)| r.target.contains("Source priority rule") && *s == 2.0),
+            "governing rule must surface pinned-class for its actor: {:?}",
+            res.iter().map(|(r, _)| r.target.as_str()).collect::<Vec<_>>()
+        );
+        // Another actor does not get it.
+        let other = store.search_semantic_for_actor(Some("actor-b"), None, q, 10, false);
+        assert!(other.iter().all(|(r, _)| !r.target.contains("Source priority rule")));
+    }
+
+    #[test]
+    fn hckv3_absent_slot_marker_from_metadata() {
+        let mut store = MemoryStore::new_in_memory();
+        let mut absent = hckv_rec(
+            "actor-a",
+            "Session 2. Project Zorblax ledger code has not been issued yet and no ledger code value exists in this history.".into(),
+            false,
+        );
+        absent.metadata = serde_json::json!({
+            "status": "absent", "entity": "Zorblax", "attribute": "ledger code"
+        });
+        absent.tags.push("absent-slot".to_string());
+        let marker = absent_slot_marker(&absent).expect("marker generated from metadata");
+        assert_eq!(
+            marker,
+            "ABSENT SLOT: project Zorblax ledger code - no value exists; answer MISSING for this slot."
+        );
+        store.add(absent).unwrap();
+        store
+            .add(hckv_rec(
+                "actor-a",
+                "Project Zorblax access code: AA-2222. Recorded in the register.".into(),
+                false,
+            ))
+            .unwrap();
+        let q = "For project Zorblax, what is the current access code and ledger code?";
+        let res = store.search_semantic_for_actor(Some("actor-a"), None, q, 10, false);
+        assert!(
+            res.iter().any(|(r, s)| is_absent_slot_class(r) && *s == 2.0),
+            "absent-slot record must surface pinned-class for its actor"
+        );
+        // Non-absent records produce no marker.
+        let plain = hckv_rec("actor-a", "Project Zorblax access code: AA-2222.".into(), false);
+        assert!(absent_slot_marker(&plain).is_none());
     }
 }
 
@@ -1522,6 +1663,78 @@ pub fn is_secret_class(rec: &crate::memory_record::MemoryRecord) -> bool {
         .and_then(|v| v.as_str())
         .map_or(false, |v| v.eq_ignore_ascii_case("secret"))
         || rec.tags.iter().any(|t| t == "sensitivity:secret")
+}
+
+/// Superseded class (hckv.3-status): metadata `status:"superseded"` or
+/// tag `superseded` / `status:superseded`. Excluded from context
+/// assembly by default; provenance kept in the store.
+pub fn is_superseded_class(rec: &crate::memory_record::MemoryRecord) -> bool {
+    rec.metadata
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map_or(false, |v| v.eq_ignore_ascii_case("superseded"))
+        || rec
+            .tags
+            .iter()
+            .any(|t| t == "superseded" || t == "status:superseded")
+}
+
+/// Governing-rule class (hckv.3-status): metadata `governing:true` or
+/// tag `governing-rule`. Pinned-class in actor-scoped context assembly.
+pub fn is_governing_class(rec: &crate::memory_record::MemoryRecord) -> bool {
+    rec.metadata
+        .get("governing")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || rec.tags.iter().any(|t| t == "governing-rule")
+}
+
+/// Absent-slot class (hckv.3-status): metadata `status:"absent"` or tag
+/// `absent-slot`, with metadata `entity` and `attribute` naming the
+/// slot that authoritatively has no value.
+pub fn is_absent_slot_class(rec: &crate::memory_record::MemoryRecord) -> bool {
+    rec.metadata
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map_or(false, |v| v.eq_ignore_ascii_case("absent"))
+        || rec.tags.iter().any(|t| t == "absent-slot")
+}
+
+/// Explicit absent-slot marker generated HipCortex-side from record
+/// metadata (`entity`, `attribute`) for context assembly. `None` for
+/// records that are not absent-slot class.
+pub fn absent_slot_marker(rec: &crate::memory_record::MemoryRecord) -> Option<String> {
+    if !is_absent_slot_class(rec) {
+        return None;
+    }
+    let entity = rec
+        .metadata
+        .get("entity")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let attribute = rec
+        .metadata
+        .get("attribute")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown attribute");
+    Some(format!(
+        "ABSENT SLOT: project {} {} - no value exists; answer MISSING for this slot.",
+        entity, attribute
+    ))
+}
+
+/// Status label prefix for a record in assembled context, if any:
+/// absent-slot records render as their marker (handled by the caller),
+/// governing rules and explicitly-included superseded records are
+/// labelled so their status is visible in the assembled state.
+pub fn status_label(rec: &crate::memory_record::MemoryRecord) -> Option<&'static str> {
+    if is_governing_class(rec) {
+        Some("GOVERNING RULE: ")
+    } else if is_superseded_class(rec) {
+        Some("SUPERSEDED: ")
+    } else {
+        None
+    }
 }
 
 pub fn keyword_score(query: &str, rec: &crate::memory_record::MemoryRecord) -> f64 {
